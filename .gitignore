@@ -1,0 +1,13 @@
+data/
+*.parquet
+*.sqlite3*
+*.json.gz
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.test-*/
+.npm-cache/
+node_modules/
+dist/
+*.pyc

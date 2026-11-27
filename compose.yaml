@@ -1,0 +1,21 @@
+services:
+  planner:
+    image: tft-planner:local
+    build: .
+    restart: unless-stopped
+    user: "${TFT_UID:-1000}:${TFT_GID:-1000}"
+    ports:
+      - "${TFT_BIND_ADDRESS:-0.0.0.0}:${TFT_PORT:-8787}:8787"
+    environment:
+      TFT_SYNC_HOURS: "${TFT_SYNC_HOURS:-0}"
+    volumes:
+      - type: bind
+        source: "${TFT_HOST_DATA:-./data}"
+        target: /data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8787/api/health', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
