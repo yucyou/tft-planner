@@ -1,7 +1,6 @@
 services:
   planner:
-    image: tft-planner:local
-    build: .
+    image: "${TFT_IMAGE:-ghcr.io/yucyou/tft-planner:latest}"
     restart: unless-stopped
     user: "${TFT_UID:-1000}:${TFT_GID:-1000}"
     ports:

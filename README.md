@@ -4,21 +4,38 @@
 
 ## 部署到飞牛 fnOS
 
-1. 把项目源码放进飞牛的一个目录，确保 Docker 能访问它。复制 `.env.example` 为 `.env`，本机使用默认端口 8787。
-2. 在项目目录下新建 `data`，或把 `TFT_HOST_DATA` 改为一个已有的绝对路径。确保配置中的 `TFT_UID`、`TFT_GID` 可以写入该目录。默认使用 UID/GID 1000，可用飞牛终端的 `id` 查看当前账号。
-3. 在该目录执行以下命令，也可在飞牛 Docker 的 Compose 项目中导入本目录的 `compose.yaml` 和源码。
+镜像地址是 `ghcr.io/yucyou/tft-planner:latest`。同一标签包含 `linux/amd64` 和 `linux/arm64`，Docker 会按飞牛机器的架构选择镜像。
+
+1. 把 [compose.yaml](compose.yaml) 下载到飞牛的项目目录。需要修改端口、镜像标签或挂载位置时，把 [.env.example](.env.example) 保存为同目录下的 `.env`。
+2. 在项目目录下新建 `data`，或把 `TFT_HOST_DATA` 指向已有目录。确保配置中的 `TFT_UID`、`TFT_GID` 有写入权限。默认使用 UID/GID 1000，可用飞牛终端的 `id` 查看当前账号。
+3. 在该目录执行以下命令，或在飞牛 Docker 的 Compose 项目中导入 `compose.yaml` 后启动。镜像包为私有时，先完成下文的 GHCR 登录。
 
 ```bash
 mkdir -p data
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose ps
 ```
 
 4. 用局域网内的电脑或手机打开 `http://NAS_IP:8787`，进入「数据管理」，导入猫咪 TFT 快照和 TFTable 页面。
 
-构建镜像时需要访问 Node、Python 镜像和包仓库。服务运行后，打开页面和查询只读本地快照。默认端口面向局域网，应用按单人自用设计，没有独立登录。
+升级时重新执行 `docker compose pull` 和 `docker compose up -d`，继续使用原数据目录。想固定版本时，在 `.env` 把 `TFT_IMAGE` 改成已发布的版本标签。备份时先停止应用，再复制数据目录，其中保存 SQLite 收藏和 Parquet 快照。
 
-更新源码后再次运行 `docker compose up -d --build`。备份时先停止应用，再复制 `data`，其中保存 SQLite 收藏和 Parquet 快照。
+### 镜像权限与版本
+
+GitHub Container Registry 首次发布镜像包时默认设为私有。私有包使用 `docker login ghcr.io -u yucyou` 登录，提示输入密码时使用带 `read:packages` 权限的 GitHub 经典访问令牌。若通过飞牛图形界面部署，请在其 Docker 镜像仓库设置中配置对应的 GHCR 凭据。公开包可以免登录拉取，仓库所有者可在 GitHub 的镜像包设置中调整可见性。令牌只在 Docker 登录界面输入，不写入 Compose 或项目文件。
+
+`main` 上的验证通过后，GitHub Actions 会发布 `latest` 和提交标签 `sha-<短提交号>`。推送形如 `v1.2.3` 的版本标签时，另发布 `1.2.3`，`latest` 仍随 `main` 更新。拉取请求会验证构建，镜像发布由 `main` 或版本标签触发。
+
+### 从源码构建
+
+准备完整源码和可写的数据目录。在项目根目录运行：
+
+```bash
+docker compose -f compose.yaml -f compose.build.yaml up -d --build
+```
+
+服务运行后，页面查询读取本地快照。默认端口面向局域网，应用按单人自用设计，没有独立登录。
 
 ## 导入数据
 
