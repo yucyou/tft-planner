@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .analysis import RANK_NAMES, active_traits, emblem_options, observed_variants, trait_changes
-from .sources import ImportError, id_key, parse_tftable
+from .sources import IMAGE_TYPES, ImportError, id_key, normalize_image, parse_tftable
 from .storage import Store, utc_now
 
 LOG = logging.getLogger('tft-planner')
@@ -115,12 +115,22 @@ def create_app(root: Path | None = None, web_root: Path | None = None):
                                           if k in active['rank_groups']]}
         return {'maomi': active, 'patches': [public_metadata(s) for s in snapshots],
                 'tftable': store.sources('tftable'), 'sync': dict(sync),
+                'media': store.media_state(active),
                 'saved': store.saved(active['patch']) if active else []}
 
     @app.post('/api/sync/maomi', status_code=202)
     def sync_maomi():
         start_sync()
         return dict(sync)
+
+    @app.post('/api/media/refresh')
+    def refresh_media():
+        try:
+            return store.refresh_images()
+        except ValueError as exc:
+            raise HTTPException(502, '无法读取图标清单，请稍后重试。') from exc
+        except OSError as exc:
+            raise HTTPException(502, '无法获取图标清单，请检查网络后重试。') from exc
 
     @app.post('/api/import/tftable')
     def import_tftable(file: Annotated[UploadFile, File()],
@@ -203,6 +213,19 @@ def create_app(root: Path | None = None, web_root: Path | None = None):
     @app.delete('/api/saved/{board_id}', status_code=204)
     def delete(board_id: int):
         store.delete_board(board_id)
+
+    @app.get('/media/{asset:path}', include_in_schema=False)
+    def media(asset: str):
+        if normalize_image(asset) != asset:
+            raise HTTPException(404, '图标不存在。')
+        target = (store.media / asset).resolve()
+        media_type = IMAGE_TYPES.get(target.suffix.lower())
+        if media_type is None or not target.is_relative_to(store.media.resolve()) or not target.is_file():
+            raise HTTPException(404, '图标不存在。')
+        headers = {'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff'}
+        if media_type == 'image/svg+xml':
+            headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        return FileResponse(target, media_type=media_type, headers=headers)
 
     if (web_root / 'assets').is_dir():
         app.mount('/assets', StaticFiles(directory=web_root / 'assets'), name='assets')

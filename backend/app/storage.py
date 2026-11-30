@@ -1,6 +1,8 @@
 import json
+import logging
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,7 +10,11 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-from .sources import ImportError, decode_boards, fetch_maomi, parse_assignment, parse_catalog, read_gzip
+from .sources import (ImportError, decode_boards, fetch_asset, fetch_maomi, image_map, normalize_image,
+                      parse_assignment, parse_catalog, read_gzip)
+
+LOG = logging.getLogger('tft-planner.storage')
+MEDIA_GROUPS = ('units', 'traits', 'emblems', 'augments', 'items')
 
 BOARD_COLUMNS = (
     "{'patch':'VARCHAR','match_id':'INTEGER','placement':'UTINYINT','level':'UTINYINT',"
@@ -33,7 +39,9 @@ class Store:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.snapshots = self.root / 'snapshots'
+        self.media = self.root / 'media'
         self.snapshots.mkdir(exist_ok=True)
+        self.media.mkdir(exist_ok=True)
         with self.db() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS sources (
@@ -72,7 +80,7 @@ class Store:
     def active_board_file(self, snapshot: dict) -> Path:
         return self.snapshots / snapshot['generation'] / 'boards.parquet'
 
-    def import_maomi(self, paths: dict) -> dict:
+    def import_maomi(self, paths: dict, download_images: bool = True) -> dict:
         core = read_gzip(paths['core'])
         meta = core['meta']
         generation = str(meta.get('generation_id', ''))
@@ -113,13 +121,90 @@ class Store:
                 rows.unlink()
                 final_dir.mkdir(exist_ok=True)
                 parquet.replace(final_dir / parquet.name)
+        media = self.cache_images(catalog) if download_images else {'total': 0, 'cached': 0}
         result = {'source': 'maomi', 'patch': patch, 'season': 18, 'environment': 'live',
                   'region': 'unknown', 'generation': generation, 'samples': meta['sampleCount'],
                   'matches': meta.get('matchCount'), 'generated_at': meta.get('generatedAt'),
                   'imported_at': utc_now(), 'rank_groups': [int(x) for x in meta.get('rankGroups', [])],
-                  'catalog': catalog}
+                  'media': media, 'catalog': catalog}
         self.publish('maomi', 'explorer', patch, result)
         return result
+
+    def image_paths(self, catalog: dict) -> set[str]:
+        return {relative for group in MEDIA_GROUPS for row in catalog.get(group, [])
+                if (relative := normalize_image(row.get('image')))}
+
+    def cache_images(self, catalog: dict) -> dict:
+        """把目录里的图标下载到本地。单个失败只记日志，不影响导入结果。"""
+        rels = sorted(self.image_paths(catalog))
+        missing = [rel for rel in rels if not (self.media / rel).is_file()]
+
+        def download(relative: str) -> None:
+            target = self.media / relative
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fetch_asset(relative, target)
+            except (ImportError, OSError) as exc:
+                LOG.warning('图标 %s 下载失败：%s', relative, exc)
+
+        if missing:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(download, missing))
+        cached = sum(1 for rel in rels if (self.media / rel).is_file())
+        return {'total': len(rels), 'cached': cached}
+
+    def media_state(self, snapshot: dict | None) -> dict:
+        if not snapshot or 'catalog' not in snapshot:
+            return {'total': 0, 'cached': 0}
+        rels = sorted(self.image_paths(snapshot['catalog']))
+        cached = sum(1 for rel in rels if (self.media / rel).is_file())
+        return {'total': len(rels), 'cached': cached}
+
+    def backfill_catalog_images(self, snapshot: dict, mapping: dict) -> tuple[dict | None, bool]:
+        patch = snapshot['patch']
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            saved = db.execute(
+                "SELECT payload FROM sources WHERE source='maomi' AND route='explorer' AND patch=?",
+                (patch,),
+            ).fetchone()
+            if saved is None:
+                return None, False
+            current = json.loads(saved[0])
+            if current['generation'] != snapshot['generation']:
+                return current, False
+            changed = False
+            for group in MEDIA_GROUPS:
+                for row in current['catalog'].get(group, []):
+                    found = mapping.get(row['id'])
+                    if not row.get('image') and found:
+                        row['image'] = found
+                        changed = True
+            if changed:
+                db.execute(
+                    "UPDATE sources SET payload=? WHERE source='maomi' AND route='explorer' AND patch=?",
+                    (json.dumps(current, ensure_ascii=False), patch),
+                )
+        return current, changed
+
+    def refresh_images(self) -> dict:
+        """读取素材目录，为已有快照补齐图标路径和本地文件。"""
+        snapshots = self.sources('maomi')
+        patched = 0
+        if snapshots:
+            with TemporaryDirectory(dir=self.root) as directory:
+                directory = Path(directory)
+                assets, static = directory / 'assets.json', directory / 'static.js'
+                fetch_maomi('catalog', assets)
+                fetch_maomi('static', static)
+                mapping = image_map(json.loads(assets.read_text(encoding='utf-8-sig')),
+                                    parse_assignment(static, '__TFT_S18_STATIC__'))
+            for snapshot in snapshots:
+                current, changed = self.backfill_catalog_images(snapshot, mapping)
+                patched += changed
+                if current:
+                    self.cache_images(current['catalog'])
+        return {'snapshots': len(snapshots), 'patched': patched, 'media': self.media_state(self.maomi())}
 
     def sync_maomi(self) -> dict:
         with TemporaryDirectory(dir=self.root) as directory:

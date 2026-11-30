@@ -3,7 +3,9 @@ import json
 import math
 import re
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.request import Request, urlopen
+from xml.etree import ElementTree
 
 
 class ImportError(ValueError):
@@ -21,6 +23,19 @@ MAOMI = {
 }
 NEXT_DATA = re.compile(r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', re.S)
 MAX_RAW_BYTES = 160 * 1024 * 1024
+IMAGE_BASE = 'https://maomitft.com/assets/generated/'
+IMAGE_PREFIX = 'assets/generated/'
+IMAGE_TYPES = {'.avif': 'image/avif', '.webp': 'image/webp', '.png': 'image/png',
+               '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg'}
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+IMAGE_PATH = re.compile(r'[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/[A-Za-z0-9_.-]+')
+SVG_NAMESPACE = '{http://www.w3.org/2000/svg}'
+STATIC_SVG_TAGS = {
+    SVG_NAMESPACE + tag for tag in (
+        'svg', 'g', 'defs', 'path', 'circle', 'ellipse', 'line', 'polygon', 'polyline', 'rect',
+        'linearGradient', 'radialGradient', 'stop', 'clipPath', 'mask', 'use', 'symbol', 'title', 'desc',
+    )
+}
 
 
 def fetch_maomi(part: str, target: Path) -> None:
@@ -32,6 +47,63 @@ def fetch_maomi(part: str, target: Path) -> None:
             if size > 32 * 1024 * 1024:
                 raise ImportError('猫咪 TFT 数据文件超出大小限制')
             out.write(chunk)
+
+
+def static_svg(data: bytes) -> bool:
+    try:
+        markup = data.decode('utf-8-sig')
+        if '<!DOCTYPE' in markup or '<?xml-stylesheet' in markup:
+            return False
+        root = ElementTree.fromstring(markup)
+    except (UnicodeError, ElementTree.ParseError):
+        return False
+    if root.tag != SVG_NAMESPACE + 'svg':
+        return False
+    for element in root.iter():
+        if element.tag not in STATIC_SVG_TAGS:
+            return False
+        for key, value in element.attrib.items():
+            key = key.rsplit('}', 1)[-1].lower()
+            if key.startswith('on') or key in {'base', 'src'} or (key == 'href' and not value.startswith('#')):
+                return False
+    return True
+
+
+def matches_image_format(data: bytes, suffix: str) -> bool:
+    if suffix == '.avif':
+        box_end = int.from_bytes(data[:4], 'big')
+        if not 16 <= box_end <= len(data) or data[4:8] != b'ftyp':
+            return False
+        brands = [data[8:12], *(data[i:i + 4] for i in range(16, box_end, 4))]
+        return any(brand in (b'avif', b'avis') for brand in brands)
+    if suffix == '.webp':
+        return data[:4] == b'RIFF' and data[8:12] == b'WEBP'
+    if suffix == '.png':
+        return data.startswith(b'\x89PNG\r\n\x1a\n')
+    if suffix in ('.jpg', '.jpeg'):
+        return data.startswith(b'\xff\xd8\xff')
+    return suffix == '.svg' and static_svg(data)
+
+
+def fetch_asset(relative: str, target: Path) -> None:
+    suffix = target.suffix.lower()
+    if normalize_image(relative) != relative or Path(relative).suffix.lower() != suffix:
+        raise ImportError('图标路径或扩展名无效')
+    request = Request(IMAGE_BASE + relative, headers={'User-Agent': 'TFTPlanner/0.1 (personal snapshot import)'})
+    with urlopen(request, timeout=20) as response:
+        data = response.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ImportError('图标文件超出大小限制')
+    if not matches_image_format(data, suffix):
+        raise ImportError('图标内容与扩展名不符')
+    out = NamedTemporaryFile(dir=target.parent, prefix='.icon-', suffix='.part', delete=False)
+    partial = Path(out.name)
+    try:
+        with out:
+            out.write(data)
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def read_gzip(path: Path) -> dict:
@@ -51,16 +123,47 @@ def parse_assignment(path: Path, variable: str) -> dict:
     return result
 
 
+def normalize_image(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    path = value.strip().removeprefix('/').removeprefix(IMAGE_PREFIX)
+    if not IMAGE_PATH.fullmatch(path):
+        return None
+    return path if Path(path).suffix.lower() in IMAGE_TYPES else None
+
+
+def image_map(assets: dict, static: dict) -> dict:
+    """按实体 id 汇总图标路径，供已有快照回填使用。"""
+    mapping = {}
+    entities = assets.get('entities', {}) if isinstance(assets, dict) else {}
+    for group in ('units', 'traits', 'items'):
+        for key, val in entities.get(group, {}).items():
+            if found := normalize_image(val.get('image')):
+                mapping[key] = found
+    for row in static.get('units', []):
+        icon = normalize_image(row.get('icon'))
+        for key in (row.get('api_name'), row.get('name')):
+            if icon and key and key not in mapping:
+                mapping[key] = icon
+    for rows in static.get('augments', {}).values():
+        for row in rows:
+            if found := normalize_image(row.get('icon')):
+                mapping[row['id']] = found
+    return mapping
+
+
 def id_key(value: str) -> str:
     return re.sub(r'[^a-z0-9]', '', value.lower())
 
 
 def parse_catalog(assets: dict, static: dict, overview: dict, ratings: list) -> dict:
     entities = assets['entities']
-    traits = {key: {'id': key, 'name': val['name_cn'], 'breakpoints': val.get('breakpoints', [])}
+    traits = {key: {'id': key, 'name': val['name_cn'], 'breakpoints': val.get('breakpoints', []),
+                    'image': normalize_image(val.get('image'))}
               for key, val in entities['traits'].items()}
     trait_names = {row['name']: key for key, row in traits.items()}
-    units = {key: {'id': key, 'name': val['name_cn'], 'cost': val.get('cost'), 'traits': []}
+    units = {key: {'id': key, 'name': val['name_cn'], 'cost': val.get('cost'), 'traits': [],
+                   'image': normalize_image(val.get('image'))}
              for key, val in entities['units'].items()}
     by_name = {}
     for key, val in units.items():
@@ -76,6 +179,7 @@ def parse_catalog(assets: dict, static: dict, overview: dict, ratings: list) -> 
         unit_traits = row.get('traits', []) + row.get('classes', [])
         units[key]['traits'] = list(dict.fromkeys(trait_names[t] for t in unit_traits if t in trait_names))
         units[key]['ability'] = row.get('abilityName', '')
+        units[key]['image'] = units[key]['image'] or normalize_image(row.get('icon'))
     # 检索用运行时标识与静态目录可能不一样。只按明确的目录映射补齐技能和羁绊。
     for board in overview.get('data', []):
         for row in board.get('units', []):
@@ -86,7 +190,8 @@ def parse_catalog(assets: dict, static: dict, overview: dict, ratings: list) -> 
     for key, val in entities['items'].items():
         if val.get('category') == 'emblem':
             name = val['name_cn']
-            emblems.append({'id': key, 'name': name, 'trait': trait_names.get(name.removesuffix('纹章'))})
+            emblems.append({'id': key, 'name': name, 'trait': trait_names.get(name.removesuffix('纹章')),
+                            'image': normalize_image(val.get('image'))})
     ratings_by_id = {}
     for row in ratings:
         key = id_key(str(row.get('augment_id', '')))
@@ -98,19 +203,29 @@ def parse_catalog(assets: dict, static: dict, overview: dict, ratings: list) -> 
             name, description = row['name'], row.get('desc', '')
             parsed_traits = [key for key, v in traits.items() if f"【{v['name']}】" in description]
             augments.append({'id': row['id'], 'name': name, 'rarity': rarity, 'description': description,
-                             'traits': parsed_traits, 'ratings': ratings_by_id.get(id_key(row['id']), [])})
+                             'traits': parsed_traits, 'ratings': ratings_by_id.get(id_key(row['id']), []),
+                             'image': normalize_image(row.get('icon'))})
     templates = []
+    template_items = {}
     for board in overview.get('data', []):
-        selection = [row['api_name'] for row in board.get('units', []) if row.get('api_name') in units]
-        if selection:
-            templates.append({'name': board['name'], 'units': list(dict.fromkeys(selection)),
-                              'carry': next((row['api_name'] for row in board['units']
-                                             if row.get('is_mc') and row.get('api_name') in selection), None),
-                              'samples': board.get('count'), 'avg_place': board.get('avgRank'),
-                              'top4': board.get('top4Rate'), 'win_rate': board.get('top1Rate'),
-                              'population': board.get('display_population'), 'source': 'maomi'})
+        known_units = [row for row in board.get('units', []) if row.get('api_name') in units]
+        if not known_units:
+            continue
+        carry = next((row for row in known_units if row.get('is_mc')), None)
+        item_stats = (carry or {}).get('items') or {}
+        carry_items = [key for key in item_stats if key in entities['items'] and isinstance(item_stats[key], dict)]
+        carry_items.sort(key=lambda key: number(item_stats[key].get('play_rate')) or 0, reverse=True)
+        carry_items = carry_items[:3]
+        for key in carry_items:
+            item = entities['items'][key]
+            template_items[key] = {'id': key, 'name': item['name_cn'], 'image': normalize_image(item.get('image'))}
+        templates.append({'name': board['name'], 'units': list(dict.fromkeys(row['api_name'] for row in known_units)),
+                          'carry': carry['api_name'] if carry else None, 'carry_items': carry_items,
+                          'samples': board.get('count'), 'avg_place': board.get('avgRank'),
+                          'top4': board.get('top4Rate'), 'win_rate': board.get('top1Rate'),
+                          'population': board.get('display_population'), 'source': 'maomi'})
     return {'units': list(units.values()), 'traits': list(traits.values()), 'emblems': emblems,
-            'augments': augments, 'templates': templates}
+            'augments': augments, 'templates': templates, 'items': list(template_items.values())}
 
 
 def version_env(patch: str) -> str:
